@@ -1,41 +1,97 @@
 import torch
 import torch.nn as nn
-import gridroute
+from flb_router import FlbRouter
 
 
-# Any torch module can be used
-class MyModule(nn.Module):
+class SampleFLBBlock(nn.Module):
+    """Mock FLB layer block taking Forward, Lateral, and Backward inputs."""
+    def __init__(self, dim=64):
+        super().__init__()
+        self.linear = nn.Linear(dim * 3, dim)
+        self.f_proj = nn.Linear(dim, dim)
+        self.l_proj = nn.Linear(dim, dim)
+        self.b_proj = nn.Linear(dim, dim)
+
+    def forward(self, forward_in, lateral_prev, backward_above):
+        combined = torch.cat([forward_in, lateral_prev, backward_above], dim=-1)
+        h = torch.relu(self.linear(combined))
+        
+        forward_new = self.f_proj(h)
+        lateral_new = self.l_proj(h)
+        backward_new = self.b_proj(h)
+        
+        aux_loss = (forward_new ** 2).mean()
+        return forward_new, lateral_new, backward_new, aux_loss
+
+
+class SampleCheckModule(nn.Module):
+    """Pure convergence check and state management module (no task heads here)."""
     def __init__(self):
         super().__init__()
-        self.proj = nn.Linear(4, 4, bias=False)
 
-    def forward(self, input, var_name):
-        var_name = var_name + 1.0
-        output = self.proj(input)
-        return output, var_name # every variable you want to update needs to be returned, even if you don't need it in the next block.
+    def forward(self, x_out, b, prev_b):
+        # b is stacked as (num_layers, batch, tokens, dim)
+        should_halt = False
+        
+        # Check convergence across layers against previous step
+        diff = (b - prev_b).norm(dim=-1).max().item()
+        if diff <= 1e-3:
+            should_halt = True 
 
-# Conditions define what blocks run next based on the index in the schema. -1 exits the engine making this the final block.
-# The condition always receives the current block index, the step count, and then the current block's outputs.
-# You can use different conditions for each block, and they can be as complex as you want. The only requirement is that they return an integer index of the next block to run, exits engine on invalid index.
-def condition (current_block, step, output, var_name):
-    if step < 10 and output.norm() > 0.2: 
-        return current_block        # re-run the block
-    else:
-        return current_block + 1    # Go to next block (exits if this is the last block, or if it was set to -1)
+        # Update prev_b for the next tick
+        updated_prev_b = b.detach()
+        
+        # Return boolean halt flag, updated prev_b, and route x_out back to Layer 0 if desired
+        return should_halt, updated_prev_b, x_out
 
-# The schema is where the user defines the entire execution schedule, and the memory slots that will be used to route data between blocks.
-schema = gridroute.Schema()
-schema.add_slot("input", shape=(2, 4))
-schema.add_slot("output", shape=(2, 4))
-schema.add_var("var_name", dtype=torch.float32, default=0.0) # A var is a non-tensor (int, float, bool), but it is stored in a 1-element tensor on the backend.
 
-# The user can dynamically create as many blocks as they want, and the schema will assign them an index in the order they are added.
-for i in range(5):        
-    # A block can be any torch module, and needs a condition function that defines which block runs next. The inputs and outputs are the names of the slots that will be used to route data between blocks.
-    schema.add_block(MyModule(), condition, inputs=["input", "var_name"], outputs=["output", "var_name"])
+# 1. Define layers
+depth = 3
+dim = 64
 
-# The engine is used to execute the schedule and route data between blocks.
-engine = gridroute.Engine(schema)
+vars = [
+    ("aux", "sum"),             # Tells model to sum output
+    ("b", "index"),             # Tells model to index by layer
+    ("x_out"),                  # Single slot
+    ("prev_b", "index"),        # Will only be updated in check_module, but needs to be indexed by layers
+    # ("c", "index, product")   # Tells model to multiply output and index by layer
+]
 
-# The final output and var will be the result of the execution schedule. Notice we can set an initial value to var_name even though it has a default value.
-final_out, final_var = engine(inputs={"input": torch.ones((2, 4)), "var_name": 0.0}, outputs=["output", "var_name"])
+layers = [
+    (SampleFLBBlock(dim), [+1, (0, "b"), -1, "aux"]),
+    (SampleFLBBlock(dim), [+1, (0, "b"), -1, "aux"]),
+    (SampleFLBBlock(dim), [(+1, "x_out"), (0, "b"), -1, "aux"]),
+]
+
+# 2. Define check_module purely for halting and state routing
+check_module = (
+    SampleCheckModule(),
+    ("x_out", "b", "prev_b"),    # Takes final forward output, stacked lateral states, and previous b
+    ["prev_b", (-3, 0)]          # Outputs updated prev_b, and routes x_out back to Layer 0 (offset -3, rank 0)
+)
+
+# 3. Instantiate FlbRouter
+router = FlbRouter(
+    layers=layers,
+    check_module=check_module,
+    variables=vars,
+    schedule="wavefront",
+    debug=True
+)
+
+# 4. Run recurrent forward pass (thinking in circles)
+x = torch.randn(2, 16, dim)
+outputs = router(
+    x, 
+    max_steps=5, 
+    init_vars={"prev_b": torch.zeros(3, 2, 16, dim)}
+)
+
+print("\n--- Execution Complete ---")
+print("Collected variables:", list(outputs.keys()))
+print("Final settled x_out shape:", outputs["x_out"].shape)
+print("Auxiliary loss tensor:", outputs["aux"].item())
+
+# 5. Pass final settled representations into your decoder / task head *after* the loop
+# decoder = MyMultiscaleDecoder(dim=dim, num_classes=10)
+# logits = decoder(outputs["x_out"], outputs["b"])

@@ -1,22 +1,31 @@
+import torch
 from setuptools import setup, find_packages
-from torch.utils.cpp_extension import BuildExtension, CppExtension
+from torch.utils.cpp_extension import BuildExtension, CppExtension, CUDAExtension, CUDA_HOME
+
+use_cuda = (torch.version.cuda is not None) and (CUDA_HOME is not None)
+ext_class = CUDAExtension if use_cuda else CppExtension
+cxx_flags = ["-O3", "-std=c++20"]
+if use_cuda:
+    cxx_flags.append("-DWITH_CUDA")
 
 setup(
-    name="gridroute",
+    name="FLB-Router",
     version="0.1.0",
     author="Abraham Furlan",
-    description="Dynamic C++ Memory Routing Engine for Recurrent Transformer Architectures",
-    packages=find_packages(),
+    description="C++ and CUDA Wavefront Routing Engine for FLB Architectures",
+    package_dir={"": "src"},
+    packages=find_packages(where="src", exclude=["tests", "tests.*"]),
     ext_modules=[
-        CppExtension(
-            name="gridroute._C",
+        ext_class(
+            name="flb_router._C",
             sources=[
-                "csrc/router.cpp",
-                "csrc/bindings.cpp",
+                "src/backend/router.cpp",
+                "src/backend/cuda_context.cpp",
+                "src/backend/bindings.cpp",
             ],
-            include_dirs=["csrc"],
+            include_dirs=["src/backend"],
             extra_compile_args={
-                "cxx": ["-O3", "-std=c++20"]
+                "cxx": cxx_flags
             },
         )
     ],

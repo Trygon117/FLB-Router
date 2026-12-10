@@ -1,15 +1,21 @@
 #include "router.h"
+#include "wavefront.h"
 
 #include <algorithm>
 #include <atomic>
-#include <functional>
 #include <iostream>
 #include <thread>
 #include <unordered_set>
 
-#include <c10/core/InferenceMode.h>
-
 namespace flb_router {
+
+namespace {
+
+torch::Tensor slice_token(const torch::Tensor& x, int64_t seq_dim, int64_t step, bool keepdim) {
+    return keepdim ? x.narrow(seq_dim, step, 1) : x.select(seq_dim, step);
+}
+
+} // namespace
 
 Router::Router(bool debug) : debug_(debug) {}
 
@@ -17,16 +23,11 @@ void Router::set_layers(const std::vector<torch::jit::Module>& layers) {
     TORCH_CHECK(!layers.empty(), "FlbRouter requires at least one layer.");
     layers_ = layers;
 
-    idx_tensors_.clear();
-    idx_tensors_.reserve(layers_.size());
-    auto cpu_long = torch::TensorOptions().dtype(torch::kLong).device(torch::kCPU);
-
     // Detect if any two depths share the exact same TorchScript module pointer.
     std::unordered_set<const void*> seen_modules;
     has_shared_layers_ = false;
-    for (size_t i = 0; i < layers_.size(); ++i) {
-        idx_tensors_.push_back(torch::tensor(static_cast<int64_t>(i), cpu_long));
-        const void* ptr = layers_[i]._ivalue().get();
+    for (const auto& layer : layers_) {
+        const void* ptr = layer._ivalue().get();
         if (!seen_modules.insert(ptr).second) {
             has_shared_layers_ = true;
         }
@@ -46,186 +47,352 @@ void Router::set_layers(const std::vector<torch::jit::Module>& layers) {
     }
 }
 
-void Router::ensure_tick_cache(int64_t total_ticks) {
-    auto cpu_long = torch::TensorOptions().dtype(torch::kLong).device(torch::kCPU);
-    while (static_cast<int64_t>(tick_tensors_.size()) < total_ticks) {
-        int64_t t = static_cast<int64_t>(tick_tensors_.size());
-        tick_tensors_.push_back(torch::tensor(t, cpu_long));
-    }
-}
-
-void Router::run_layer_step(
-    int64_t i,
-    int64_t s,
-    int64_t num_layers,
-    int64_t seq_dim,
-    bool keepdim,
-    const torch::Tensor& x,
-    std::vector<torch::Tensor>& f_state,
-    std::vector<torch::Tensor>& l_state,
-    std::vector<torch::Tensor>& b_state,
-    std::vector<torch::Tensor>& top_outputs
-) {
-    const int64_t t = i + 2 * s;
-    if (debug_) {
-        std::lock_guard<std::mutex> lock(debug_mutex_);
-        std::cout << "[FlbRouter | Tick " << t << "] L" << i << "(s=" << s << ")" << std::endl;
-    }
-
-    // Bind this thread to the layer's GPU device/stream and wait on cross-stream neighbors.
-    CudaContext::LayerGuard guard(cuda_ctx_, i, s, num_layers, f_state, b_state);
-
-    torch::Tensor f_in = (i == 0)
-        ? (keepdim ? x.narrow(seq_dim, s, 1) : x.select(seq_dim, s))
-        : f_state[i - 1];
-
-    torch::Tensor l_in = (s == 0) ? torch::zeros_like(f_in) : l_state[i];
-    torch::Tensor b_in = (i == num_layers - 1 || s == 0)
-        ? torch::zeros_like(f_in)
-        : b_state[i + 1];
-
-    std::vector<torch::jit::IValue> inputs;
-    inputs.reserve(5);
-    inputs.emplace_back(f_in);
-    inputs.emplace_back(l_in);
-    inputs.emplace_back(b_in);
-    inputs.emplace_back(idx_tensors_[i]);
-    inputs.emplace_back(tick_tensors_[t]);
-
-    auto out_iv = layers_[i].forward(inputs);
-    TORCH_CHECK(
-        out_iv.isTuple(),
-        "Layer ", i, " must return a 3-tuple (forward_out, lateral_out, backward_out)."
-    );
-    const auto& elems = out_iv.toTuple()->elements();
-    TORCH_CHECK(
-        elems.size() == 3,
-        "Layer ", i, " returned ", elems.size(), " outputs, expected 3."
-    );
-
-    f_state[i] = elems[0].toTensor();
-    l_state[i] = elems[1].toTensor();
-    b_state[i] = elems[2].toTensor();
-
-    if (i == num_layers - 1) {
-        top_outputs[s] = f_state[i];
-    }
-
-    cuda_ctx_.mark_layer_done(i);
-}
-
-std::pair<torch::Tensor, std::vector<torch::Tensor>> Router::forward(
+int64_t Router::validate_forward_args(
     const torch::Tensor& x,
     int64_t seq_dim,
-    bool keepdim
-) {
+    const RunConfig& config,
+    const InitialState& init_state,
+    int64_t max_iters,
+    double converge_fraction
+) const {
     TORCH_CHECK(!layers_.empty(), "No layers set on C++ Router. Call set_layers first.");
 
-    const int64_t num_layers = static_cast<int64_t>(layers_.size());
     const int64_t ndim = x.dim();
     if (seq_dim < 0) {
         seq_dim += ndim;
     }
     TORCH_CHECK(seq_dim >= 0 && seq_dim < ndim, "seq_dim is out of range for input tensor.");
+    TORCH_CHECK(x.size(seq_dim) > 0, "Input sequence length along seq_dim must be greater than 0.");
+    TORCH_CHECK(max_iters >= 1, "max_iters must be at least 1.");
+    TORCH_CHECK(
+        converge_fraction >= 0.0 && converge_fraction <= 1.0,
+        "converge_fraction must be between 0.0 and 1.0."
+    );
 
-    const int64_t seq_len = x.size(seq_dim);
-    TORCH_CHECK(seq_len > 0, "Input sequence length along seq_dim must be greater than 0.");
-
-    const int64_t total_ticks = 2 * seq_len + num_layers - 2;
-    ensure_tick_cache(total_ticks);
-
-    std::vector<torch::Tensor> f_state(num_layers);
-    std::vector<torch::Tensor> l_state(num_layers);
-    std::vector<torch::Tensor> b_state(num_layers);
-    std::vector<torch::Tensor> top_outputs(seq_len);
-
-    cuda_ctx_.begin_pass(x, num_layers);
-
-    if (!pool_ || num_layers == 1) {
-        // Serial fallback for 1-layer stacks or shared-weight modules.
-        for (int64_t t = 0; t < total_ticks; ++t) {
-            for (int64_t i = 0; i < num_layers; ++i) {
-                if (t < i || ((t - i) % 2 != 0)) {
-                    continue;
-                }
-                const int64_t s = (t - i) / 2;
-                if (s >= seq_len) {
-                    continue;
-                }
-                run_layer_step(
-                    i, s, num_layers, seq_dim, keepdim, x,
-                    f_state, l_state, b_state, top_outputs
-                );
-            }
-        }
-    } else {
-        // Capture caller's thread-local PyTorch modes so background workers match them.
-        const bool grad_enabled = torch::GradMode::is_enabled();
-        const bool inference_mode = c10::InferenceMode::is_enabled();
-
-        // Initialize atomic dependency counters for each (layer, token) node in the DAG.
-        const int64_t total_tasks = num_layers * seq_len;
-        auto deps = std::make_unique<std::atomic<int>[]>(total_tasks);
-        for (int64_t i = 0; i < num_layers; ++i) {
-            for (int64_t s = 0; s < seq_len; ++s) {
-                int count = 0;
-                if (i > 0) ++count;                       // Needs (i - 1, s)
-                if (i + 1 < num_layers && s > 0) ++count; // Needs (i + 1, s - 1)
-                deps[i * seq_len + s].store(count, std::memory_order_relaxed);
-            }
-        }
-
-        std::atomic<bool> failed{false};
-
-        // Self-enqueuing worker lambda: runs (i, s), then pushes newly ready neighbors.
-        std::function<void(int64_t, int64_t)> schedule_task;
-        schedule_task = [&](int64_t i, int64_t s) {
-            const size_t worker_id = static_cast<size_t>(i / 2);
-            pool_->enqueue_on(worker_id, [&, i, s]() {
-                if (failed.load(std::memory_order_acquire)) {
-                    return;
-                }
-                try {
-                    c10::InferenceMode infer_guard(inference_mode);
-                    torch::AutoGradMode grad_guard(grad_enabled);
-
-                    run_layer_step(
-                        i, s, num_layers, seq_dim, keepdim, x,
-                        f_state, l_state, b_state, top_outputs
-                    );
-                } catch (...) {
-                    failed.store(true, std::memory_order_release);
-                    throw;
-                }
-
-                // Unlock layer above on the same token: (i + 1, s)
-                if (i + 1 < num_layers) {
-                    const int64_t next_idx = (i + 1) * seq_len + s;
-                    if (deps[next_idx].fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                        schedule_task(i + 1, s);
-                    }
-                }
-                // Unlock layer below on the next token: (i - 1, s + 1)
-                if (i > 0 && s + 1 < seq_len) {
-                    const int64_t next_idx = (i - 1) * seq_len + (s + 1);
-                    if (deps[next_idx].fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                        schedule_task(i - 1, s + 1);
-                    }
-                }
-            });
-        };
-
-        schedule_task(0, 0);
-        pool_->wait_all();
+    if (config.stack.forwards || config.stack.laterals || config.stack.backwards) {
+        TORCH_CHECK(
+            config.stack.zero.defined(),
+            "stack_zero must be a defined tensor when any stack_* option is enabled."
+        );
     }
 
-    cuda_ctx_.end_pass(top_outputs, l_state);
+    if (!init_state.laterals.empty()) {
+        TORCH_CHECK(
+            static_cast<int64_t>(init_state.laterals.size()) == config.num_layers,
+            "init_laterals must have length ", config.num_layers, "."
+        );
+    }
+    if (!init_state.backwards.empty()) {
+        TORCH_CHECK(
+            static_cast<int64_t>(init_state.backwards.size()) == config.num_layers,
+            "init_backwards must have length ", config.num_layers, "."
+        );
+    }
+
+    TORCH_CHECK(
+        static_cast<int64_t>(config.var_zeros.size()) == config.num_vars,
+        "var_zeros must have the same length as init_vars."
+    );
+    for (int64_t var_idx = 0; var_idx < config.num_vars; ++var_idx) {
+        TORCH_CHECK(
+            static_cast<int64_t>(init_state.vars[var_idx].size()) == config.num_layers,
+            "Each entry in init_vars must have length ", config.num_layers, "."
+        );
+        TORCH_CHECK(
+            config.var_zeros[var_idx].defined(),
+            "Each entry in var_zeros must be a defined tensor."
+        );
+    }
+
+    return seq_dim;
+}
+
+void Router::run_layer_step(
+    int64_t layer,
+    int64_t pass,
+    int64_t token_idx,
+    const RunConfig& config,
+    const InitialState& init_state,
+    bool wait_bwd_above,
+    bool require_converged,
+    bool clear_prev_on_top,
+    const torch::Tensor& layer0_input,
+    std::vector<PassState>& passes
+) {
+    const int64_t tick = layer + 2 * pass;
+    if (debug_) {
+        std::lock_guard<std::mutex> lock(debug_mutex_);
+        if (require_converged) {
+            std::cout << "[FlbRouter | Token " << token_idx << " | Tick " << tick
+                      << "] L" << layer << "(iter=" << pass << ")" << std::endl;
+        } else {
+            std::cout << "[FlbRouter | Tick " << tick << "] L" << layer
+                      << "(s=" << pass << ")" << std::endl;
+        }
+    }
+
+    torch::Tensor bwd_above;
+    if (layer + 1 < config.num_layers) {
+        if (pass > 0) {
+            bwd_above = passes[pass - 1].backwards[layer + 1];
+        } else if (!init_state.backwards.empty() && init_state.backwards[layer + 1].defined()) {
+            bwd_above = init_state.backwards[layer + 1];
+        }
+    }
+
+    // Bind this worker to the layer's GPU device/stream and sync cross-stream reads
+    // before allocating any zeros_like tensors or launching layer ops.
+    StreamManager::LayerGuard guard(
+        streams_, layer, wait_bwd_above, config, passes[pass], bwd_above
+    );
+
+    if (layer == 0 && config.stack.forwards) {
+        passes[pass].input_token = layer0_input;
+    }
+
+    const torch::Tensor& fwd_in = (layer == 0) ? layer0_input : passes[pass].forwards[layer - 1];
+    auto inputs = build_layer_inputs(
+        layer, pass, tick, config, init_state, fwd_in, bwd_above, passes
+    );
+
+    auto output_iv = layers_[layer].forward(inputs);
+    unpack_layer_outputs(layer, config.num_vars, require_converged, output_iv, passes[pass]);
+
+    streams_.mark_layer_done(layer);
+
+    if (layer == config.num_layers - 1) {
+        passes[pass].top_out = passes[pass].forwards[layer];
+        passes[pass].forwards.clear();
+        passes[pass].input_token = torch::Tensor();
+        if (clear_prev_on_top && pass > 0) {
+            passes[pass - 1].clear(/*keep_top_out=*/true);
+        }
+    }
+}
+
+void Router::run_single_pass_sequence(
+    const torch::Tensor& x,
+    int64_t seq_dim,
+    bool keepdim,
+    const RunConfig& config,
+    const InitialState& init_state,
+    std::vector<torch::Tensor>& top_outputs,
+    std::vector<torch::Tensor>& final_laterals,
+    std::vector<torch::Tensor>& final_backwards,
+    std::vector<std::vector<torch::Tensor>>& final_custom
+) {
+    const int64_t seq_len = x.size(seq_dim);
+    std::vector<PassState> passes(seq_len);
+    for (int64_t step = 0; step < seq_len; ++step) {
+        passes[step].init(config.num_layers, config.num_vars, /*track_converged=*/false);
+    }
+
+    auto run_node = [&](int64_t layer, int64_t step) {
+        torch::Tensor token_x = (layer == 0)
+            ? slice_token(x, seq_dim, step, keepdim)
+            : torch::Tensor();
+        run_layer_step(
+            layer, step, step, config, init_state,
+            /*wait_bwd_above=*/step > 0,
+            /*require_converged=*/false,
+            /*clear_prev_on_top=*/true,
+            token_x, passes
+        );
+    };
+
+    if (!pool_ || config.num_layers == 1) {
+        run_wavefront_serial_ticks(config.num_layers, seq_len, run_node);
+    } else {
+        std::atomic<int64_t> fixed_limit{seq_len};
+        run_wavefront_dag(
+            *pool_, config.num_layers, seq_len, fixed_limit, run_node,
+            [](int64_t, int64_t) {}
+        );
+    }
+
+    for (int64_t step = 0; step < seq_len; ++step) {
+        top_outputs[step] = std::move(passes[step].top_out);
+    }
+    auto& last_pass = passes[seq_len - 1];
+    final_laterals = std::move(last_pass.laterals);
+    final_backwards = std::move(last_pass.backwards);
+    final_custom = std::move(last_pass.custom);
+
+    last_iters_.assign(static_cast<size_t>(seq_len), 1);
+    last_ticks_ = 2 * seq_len + config.num_layers - 2;
+}
+
+int64_t Router::run_settling_token(
+    int64_t token_idx,
+    const RunConfig& config,
+    int64_t max_iters,
+    bool check_convergence,
+    int64_t required_votes,
+    const torch::Tensor& token_x,
+    std::vector<torch::Tensor>& cur_laterals,
+    std::vector<torch::Tensor>& cur_backwards,
+    std::vector<std::vector<torch::Tensor>>& cur_vars,
+    torch::Tensor& token_out
+) {
+    const int64_t top_layer = config.num_layers - 1;
+    InitialState init_state{cur_laterals, cur_backwards, cur_vars};
+
+    std::vector<PassState> passes(max_iters);
+    for (int64_t pass = 0; pass < max_iters; ++pass) {
+        passes[pass].init(config.num_layers, config.num_vars, /*track_converged=*/true);
+    }
+
+    convergence_.begin_token(max_iters, check_convergence, required_votes);
+    int64_t best_pass = max_iters - 1;
+
+    if (!pool_ || config.num_layers == 1) {
+        run_wavefront_serial_passes(
+            config.num_layers,
+            max_iters,
+            [&](int64_t layer, int64_t pass) {
+                run_layer_step(
+                    layer, pass, token_idx, config, init_state,
+                    /*wait_bwd_above=*/(pass > 0 || token_idx > 0),
+                    /*require_converged=*/true,
+                    /*clear_prev_on_top=*/false,
+                    token_x, passes
+                );
+            },
+            [&](int64_t pass) -> bool {
+                if (convergence_.check_serial_pass(
+                        pass, top_layer, passes[pass].converged, streams_
+                    )) {
+                    best_pass = pass;
+                    return true;
+                }
+                if (pass > 0) {
+                    passes[pass - 1].clear();
+                }
+                return false;
+            }
+        );
+    } else {
+        run_wavefront_dag(
+            *pool_,
+            config.num_layers,
+            max_iters,
+            convergence_.pass_limit(),
+            [&](int64_t layer, int64_t pass) {
+                run_layer_step(
+                    layer, pass, token_idx, config, init_state,
+                    /*wait_bwd_above=*/(pass > 0 || token_idx > 0),
+                    /*require_converged=*/true,
+                    /*clear_prev_on_top=*/false,
+                    token_x, passes
+                );
+                if (layer == top_layer) {
+                    convergence_.on_top_layer_done(
+                        pass, top_layer, passes[pass].converged, streams_
+                    );
+                }
+            },
+            [&](int64_t layer, int64_t) {
+                convergence_.poll_and_reclaim(layer, top_layer, streams_, passes);
+            }
+        );
+        best_pass = convergence_.finalize_token(streams_);
+    }
+
+    // Roll back to best_pass; speculative passes > best_pass drop when passes destructs.
+    auto& chosen = passes[best_pass];
+    token_out = std::move(chosen.top_out);
+    cur_laterals = std::move(chosen.laterals);
+    cur_backwards = std::move(chosen.backwards);
+    cur_vars = std::move(chosen.custom);
+
+    return best_pass + 1;
+}
+
+ForwardResult Router::forward(
+    const torch::Tensor& x,
+    int64_t seq_dim,
+    bool keepdim,
+    const std::vector<torch::Tensor>& init_laterals,
+    const std::vector<torch::Tensor>& init_backwards,
+    const std::vector<std::vector<torch::Tensor>>& init_vars,
+    const std::vector<torch::Tensor>& var_zeros,
+    int64_t max_iters,
+    double converge_fraction,
+    bool stack_forwards,
+    bool stack_laterals,
+    bool stack_backwards,
+    const torch::Tensor& stack_zero
+) {
+    RunConfig config{
+        static_cast<int64_t>(layers_.size()),
+        static_cast<int64_t>(init_vars.size()),
+        StackConfig{stack_forwards, stack_laterals, stack_backwards, stack_zero},
+        var_zeros
+    };
+    InitialState init_state{init_laterals, init_backwards, init_vars};
+
+    seq_dim = validate_forward_args(
+        x, seq_dim, config, init_state, max_iters, converge_fraction
+    );
+    const int64_t seq_len = x.size(seq_dim);
+
+    streams_.begin_pass(x, config, init_state);
+
+    std::vector<torch::Tensor> top_outputs(seq_len);
+    std::vector<torch::Tensor> final_laterals;
+    std::vector<torch::Tensor> final_backwards;
+    std::vector<std::vector<torch::Tensor>> final_custom;
+
+    if (max_iters == 1) {
+        run_single_pass_sequence(
+            x, seq_dim, keepdim, config, init_state,
+            top_outputs, final_laterals, final_backwards, final_custom
+        );
+    } else {
+        const bool check_convergence = (converge_fraction > 0.0);
+        const int64_t required_votes = ConvergenceTracker::compute_required_votes(
+            converge_fraction, config.num_layers
+        );
+        if (check_convergence) {
+            convergence_.prepare(max_iters, streams_);
+        }
+
+        std::vector<torch::Tensor> cur_laterals = init_laterals;
+        std::vector<torch::Tensor> cur_backwards = init_backwards;
+        std::vector<std::vector<torch::Tensor>> cur_vars = init_vars;
+
+        last_iters_.clear();
+        last_iters_.reserve(static_cast<size_t>(seq_len));
+        int64_t total_ticks = 0;
+
+        for (int64_t step = 0; step < seq_len; ++step) {
+            torch::Tensor token_x = slice_token(x, seq_dim, step, keepdim);
+            const int64_t iters_used = run_settling_token(
+                step, config, max_iters, check_convergence, required_votes,
+                token_x, cur_laterals, cur_backwards, cur_vars, top_outputs[step]
+            );
+            last_iters_.push_back(iters_used);
+            total_ticks += (2 * iters_used + config.num_layers - 2);
+        }
+
+        final_laterals = std::move(cur_laterals);
+        final_backwards = std::move(cur_backwards);
+        final_custom = std::move(cur_vars);
+        last_ticks_ = total_ticks;
+    }
+
+    streams_.end_pass(top_outputs, final_laterals, final_backwards, final_custom);
 
     torch::Tensor sequence_out = keepdim
         ? torch::cat(top_outputs, seq_dim)
         : torch::stack(top_outputs, seq_dim);
 
-    return {sequence_out, l_state};
+    return std::make_tuple(
+        std::move(sequence_out),
+        std::move(final_laterals),
+        std::move(final_backwards),
+        std::move(final_custom)
+    );
 }
 
 } // namespace flb_router

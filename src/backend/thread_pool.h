@@ -14,30 +14,32 @@
 
 namespace flb_router {
 
+// Persistent pool with one private queue per worker thread.
+// Pinning each layer pair to one worker avoids duplicate cuBLAS workspaces across streams.
 class ThreadPool {
 public:
     explicit ThreadPool(size_t num_threads) {
         const size_t count = std::max<size_t>(1, num_threads);
         workers_.reserve(count);
-        for (size_t i = 0; i < count; ++i) {
-            auto w = std::make_unique<Worker>();
-            Worker* raw = w.get();
-            w->thread = std::thread([this, raw] { worker_loop(raw); });
-            workers_.push_back(std::move(w));
+        for (size_t idx = 0; idx < count; ++idx) {
+            auto worker = std::make_unique<Worker>();
+            Worker* raw = worker.get();
+            worker->thread = std::thread([this, raw] { worker_loop(raw); });
+            workers_.push_back(std::move(worker));
         }
     }
 
     ~ThreadPool() {
-        for (auto& w : workers_) {
+        for (auto& worker : workers_) {
             {
-                std::lock_guard<std::mutex> lock(w->mutex);
-                w->stop = true;
+                std::lock_guard<std::mutex> lock(worker->mutex);
+                worker->stop = true;
             }
-            w->cv.notify_one();
+            worker->wake_cv.notify_one();
         }
-        for (auto& w : workers_) {
-            if (w->thread.joinable()) {
-                w->thread.join();
+        for (auto& worker : workers_) {
+            if (worker->thread.joinable()) {
+                worker->thread.join();
             }
         }
     }
@@ -48,16 +50,16 @@ public:
     // Push a task onto a specific pinned worker's queue and wake it.
     // Safe to call from both the main thread and active worker threads.
     void enqueue_on(size_t worker_id, std::function<void()> task) {
-        const size_t idx = worker_id % workers_.size();
+        const size_t slot = worker_id % workers_.size();
         {
             std::lock_guard<std::mutex> lock(done_mutex_);
             ++in_flight_;
         }
         {
-            std::lock_guard<std::mutex> lock(workers_[idx]->mutex);
-            workers_[idx]->tasks.emplace(std::move(task));
+            std::lock_guard<std::mutex> lock(workers_[slot]->mutex);
+            workers_[slot]->tasks.emplace(std::move(task));
         }
-        workers_[idx]->cv.notify_one();
+        workers_[slot]->wake_cv.notify_one();
     }
 
     // Block until every queued and running task has finished.
@@ -80,25 +82,27 @@ private:
     struct Worker {
         std::queue<std::function<void()>> tasks;
         std::mutex mutex;
-        std::condition_variable cv;
+        std::condition_variable wake_cv;
         bool stop = false;
         std::thread thread;
     };
 
-    void worker_loop(Worker* w) {
+    void worker_loop(Worker* worker) {
         while (true) {
             std::function<void()> task;
             {
-                std::unique_lock<std::mutex> lock(w->mutex);
-                w->cv.wait(lock, [w] { return !w->tasks.empty() || w->stop; });
-                if (w->stop && w->tasks.empty()) {
+                std::unique_lock<std::mutex> lock(worker->mutex);
+                worker->wake_cv.wait(lock, [worker] {
+                    return !worker->tasks.empty() || worker->stop;
+                });
+                if (worker->stop && worker->tasks.empty()) {
                     return;
                 }
-                task = std::move(w->tasks.front());
-                w->tasks.pop();
+                task = std::move(worker->tasks.front());
+                worker->tasks.pop();
             }
 
-            // Execute outside the queue lock so other threads can pop or enqueue work.
+            // Execute outside the queue lock so other threads can enqueue or pop work.
             std::exception_ptr caught = nullptr;
             try {
                 task();
@@ -106,7 +110,7 @@ private:
                 caught = std::current_exception();
             }
 
-            // Destroy captured state before signaling completion to wait_all().
+            // Release captured tensors before signaling completion to wait_all().
             task = nullptr;
 
             bool all_done = false;

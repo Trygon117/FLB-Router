@@ -14,14 +14,15 @@ setup(
     author="Abraham Furlan",
     description="C++ and CUDA Wavefront Routing Engine for FLB Architectures",
     package_dir={"": "src"},
-    packages=find_packages(where="src", exclude=["tests", "tests.*"]),
+    packages=find_packages(where="src", exclude=["tests", "tests.*", "benchmarks", "benchmarks.*"]),
     ext_modules=[
         ext_class(
             name="flb_router._C",
-            sources=[
-                "src/backend/router.cpp",
-                "src/backend/cuda_context.cpp",
+            sources = [
                 "src/backend/bindings.cpp",
+                "src/backend/convergence.cpp",
+                "src/backend/router.cpp",
+                "src/backend/stream_manager.cpp",
             ],
             include_dirs=["src/backend"],
             extra_compile_args={

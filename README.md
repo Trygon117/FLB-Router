@@ -1,65 +1,147 @@
-# FLB-Router: C++ / CUDA Wavefront Routing Engine for FLB Architectures
- 
-FLB-Router is a C++ and CUDA routing engine with a lightweight Python interface and PyTorch JIT compilation. It executes staggered multi-stream wavefront recurrence for Feedforward-Lateral-Backward (FLB) neural network layers.
+# FLB-Router
 
-## V1 Frontend & API Design
+FLB-Router is a C++ and CUDA routing engine with a lightweight Python interface and PyTorch JIT compilation. It runs staggered multi-stream wavefront recurrence for Feedforward-Lateral-Backward (FLB) neural network layers.
 
-| Area | V1 Decision | Reasoning / Notes | Location |
+## V2 Frontend & API Design
+
+| Area | V2 Decision | Reasoning / Notes | Location |
 | :--- | :--- | :--- | :--- |
-| **Core Connections** | Fixed triadic wiring between adjacent layers for forward, lateral, and backward signals | Keeps routing simple and bug-free while still supporting heterogeneous layers, such as different widths or a custom decoder head at the top. No skip connections or custom routing tuples in V1. | `src/flb_router/`, `src/backend/router.cpp` |
-| **Input Handling** | Sequential token slicing along a user-defined `seq_dim` with a `keepdim` flag | Uses zero-copy tensor views on CPU or GPU so layers can handle any tensor rank, from 3D sequences to 4D patch grids like `(Batch, Steps, Patches, Dim)`. | `src/flb_router/`, `src/backend/router.cpp` |
-| **Layer Signature** | Inputs `(forward_in, lateral_in, backward_in, idx, tick)` and outputs `(forward_out, lateral_out, backward_out)` | Passes `idx` and `tick` as 0D integer tensors so users do not need TorchScript type hints, keeping the interface ready for future features. | `src/flb_router/`, `src/backend/router.cpp` |
-| **Compilation** | Lazy compilation on the first forward pass via `torch.jit.script` with a `trace` fallback | Keeps `.to(device)` flexible and preserves Python `if` statements inside layers. Compilation logic lives in a dedicated `LayerCompiler` helper. | `src/flb_router/` |
-| **Router Outputs** | Returns `(sequence_out, final_laterals)` | Collects every top-layer forward output across the wavefront along with each layer's final lateral state. | `src/backend/router.cpp` |
-| **Halting Rule** | None in V1 | The wavefront runs for the full input sequence. Full-stack early halting with a user-defined convergence check is deferred to V2. | Planned for V2 |
-| **Extra Variables** | None in V1 | Layers only exchange forward, lateral, and backward tensors. Custom state variables and in-loop auxiliary losses are deferred to V2. | Planned for V2 |
-| **Future Work** | Early halting, custom state variables, and autoregressive single-token inference | Deferred to V2 now that V1 parity testing and benchmarking are complete. | Planned for V2 |
+| **Core Connections** | Fixed triadic wiring between adjacent layers plus optional destination-indexed stacked streams (`stack_forwards`, `stack_laterals`, `stack_backwards`) | Keeps default routing simple while allowing upward skip connections and heterogeneous stacks like an encoder with a `MultiscaleDecoder` head. Turning a flag on replaces that input with a length `L` list where slot `idx` holds the layer's direct incoming signal and slots above `idx` are zeroed out. | `src/flb_router/flb_router.py`, `src/backend/pass_state.h` |
+| **Input Handling** | Sequential token slicing along a user-defined `seq_dim` with a `keepdim` flag, plus state resumption via `init_laterals`, `init_backwards`, and `init_vars` | Uses zero-copy tensor views on CPU or GPU for any tensor rank (from 3D sequences to 4D patch grids like `(Batch, Steps, Patches, Dim)`), enabling chunked training and single-token autoregressive stepping. | `src/flb_router/flb_router.py`, `src/backend/router.cpp` |
+| **Layer Signature** | Inputs `(forward_in, lateral_in, backward_in, idx, tick, *custom_vars)` and outputs `(forward_out, lateral_out, backward_out, [converged], *custom_vars)` | Passes `idx` and `tick` as plain Python `int` values instead of 0D tensors so layers can branch and index lists natively in TorchScript without tensor conversion overhead. | `src/flb_router/flb_router.py`, `src/backend/pass_state.h` |
+| **Compilation** | Lazy compilation on the first forward pass via `torch.jit.script` only (the V1 `trace` fallback was removed), cached by `(layer IDs, device, dtype, training)` with shared-module deduplication | Keeps `.to(device)` and layer swapping flexible while guaranteeing Python control flow (`if idx`, `tick`, convergence checks) is never silently frozen. Raises a clear error if a layer is not scriptable. | `src/flb_router/helpers/compiler.py` |
+| **Router Outputs** | Returns `(sequence_out, final_laterals, final_backwards, *final_custom_vars)` alongside `last_iters()` and `last_ticks()` helpers | Returning final backward states and custom variables lets callers resume chunks or detached-state loops seamlessly and inspect how many settling passes each token used. | `src/flb_router/flb_router.py`, `src/backend/router.h/.cpp` |
+| **Halting Rule** | Per-input adaptive settling via `max_iters` and `converge_fraction` (a float in `[0.0, 1.0]` or `None`) | Each layer returns a 0D boolean `converged` flag when `max_iters > 1`, and the stack halts once the required fraction agrees. Setting `max_iters=1` runs normal sequential mode on the exact same layer class. | `src/flb_router/flb_router.py`, `src/backend/router.cpp`, `src/backend/convergence.h/.cpp` |
+| **Extra Variables** | Declared through `layer_vars` in `FlbRouter.__init__` using a scalar default (like `0` or `1.0`) or `"like_input"` | Passed as a masked length `L` list where lower slots (`j < idx`) expose current-pass upward reads, slot `idx` holds the layer's previous value, and upper slots (`j > idx`) are zeroed. Supports in-loop JEPA auxiliary losses and per-layer state tracking. | `src/flb_router/flb_router.py`, `src/backend/pass_state.h` |
+| **Future Work (V3)** | Move from TorchScript to an AOTInductor or `torch.export` runtime, add a bounded speculation cap for async convergence, and explore multi-GPU pipeline placement | Combining cross-layer wavefront scheduling with fused Inductor kernels would close the training speed and VRAM gap against `torch.compile`, while capping speculative depth would trim early-halt overhead and inference VRAM. | Planned for V3 |
 
-## V1 Backend Design
+## V2 Backend Design
 
-| Area | V1 Decision | Reasoning / Notes | Location |
+| Area | V2 Decision | Reasoning / Notes | Location |
 | :--- | :--- | :--- | :--- |
-| **Modular Architecture** | Split C++ code into separate modules for threading, CUDA context, routing, and Python bindings | Moves all `#ifdef WITH_CUDA` stream and event plumbing out of the scheduler so each file stays short and focused on one job. | `src/backend/` (`thread_pool.h`, `cuda_context.h/.cpp`, `router.h/.cpp`, `bindings.cpp`) |
+| **Modular Architecture** | Split the C++ extension into focused modules for threading, stream management, convergence tracking, pass state packing, wavefront scheduling, orchestration, and Python bindings | Moving stream ownership into `stream_manager.h/.cpp`, convergence polling into `convergence.h/.cpp`, tensor packing into `pass_state.h`, and the DAG scheduler into `wavefront.h` keeps `router.cpp` short and focused on high-level orchestration. | `src/backend/` (`thread_pool.h`, `stream_manager.h/.cpp`, `convergence.h/.cpp`, `pass_state.h`, `wavefront.h`, `router.h/.cpp`, `bindings.cpp`) |
 | **GIL Release** | Releases Python's Global Interpreter Lock when entering C++ `forward()` | Lets background C++ threads dispatch compiled `torch::jit::Module` layers across multiple CPU cores at the same time without stalling on Python. | `src/backend/bindings.cpp` |
-| **Wavefront Scheduling** | Barrier-free dependency graph (DAG) driven by atomic counters per `(layer, token)` node | Finishing a layer unlocks its two downstream neighbors right away instead of waiting at a CPU barrier every tick. Logical ticks (`t = i + 2s`) still preserve causal feedback timing. | `src/backend/router.cpp` |
-| **Paired CUDA Streams** | `ceil(L / 2)` persistent non-blocking CUDA streams shared by adjacent layer pairs `(2k, 2k + 1)` | Cuts stream overhead in half while still letting every active layer in a wave execute concurrently on the GPU. | `src/backend/cuda_context.h/.cpp` |
+| **Unified Wavefront Scheduling** | Single barrier-free dependency graph (`run_wavefront_dag`) driven by atomic counters per `(layer, pass)` node, shared by both single-pass and settling modes | Finishing a layer unlocks `(layer + 1, pass)` and `(layer - 1, pass + 1)` right away while preserving causal feedback timing (`tick = layer + 2 * pass`) and watching an atomic `pass_limit` to stop launching new passes when convergence hits. | `src/backend/wavefront.h`, `src/backend/router.cpp` |
+| **Paired CUDA Streams** | `ceil(L / 2)` persistent non-blocking CUDA streams shared by adjacent layer pairs `(2k, 2k + 1)` | Cuts stream overhead in half while still letting every active layer in a wave execute concurrently on the GPU. | `src/backend/stream_manager.h/.cpp` |
 | **Stream-Pinned Thread Pool** | Persistent pool of `min(ceil(L / 2), hardware_concurrency)` workers with one private queue per thread | Pinning Worker `k` strictly to Stream `k` stops threads from creating duplicate 8.125 MB cuBLAS workspaces across streams, avoiding over 550 MB of workspace buildup in benchmarks. | `src/backend/thread_pool.h`, `src/backend/router.cpp` |
-| **Cross-Stream Sync & Safety** | Stack-allocated `LayerGuard` binds device and stream, waits on neighbor events, and calls `record_stream` | Keeps background worker threads bound to the right GPU and stops PyTorch's allocator from reusing tensors before another stream finishes reading them. | `src/backend/cuda_context.h/.cpp` |
-| **Thread-Local Modes & Fallbacks** | Workers inherit caller `GradMode` and `InferenceMode`, forward exceptions, and fall back to serial dispatch for shared weights | Makes `torch.no_grad()` and error handling work normally across threads while preventing race conditions if multiple depths share one module pointer. | `src/backend/router.cpp`, `src/backend/thread_pool.h` |
-| **Memory & Backprop** | Automatic PyTorch Autograd across streams, with user-controlled `.detach()` inside layers | PyTorch runs backward ops on the same CUDA streams used in forward, enabling real backward overlap on large workloads. Uses more peak VRAM than `torch.compile` (about 37% more on `xlarge_8L`) because TorchScript keeps unfused activations alive and cross-stream buffers stay pinned longer. | `src/backend/cuda_context.cpp`, `src/backend/router.cpp` |
-| **Resource Caching** | Pre-allocated 0D `idx` and `tick` tensors alongside persistent CUDA streams and events | Reuses setup objects across batches so repeated forward passes avoid extra allocation overhead. | `src/backend/router.cpp`, `src/backend/cuda_context.cpp` |
-| **Debugging** | Built-in `debug=True` flag protected by a mutex in C++ | Logs each `(tick, layer, step)` cleanly as worker threads run without interfering with JIT compilation or scrambling console output. | `src/backend/router.h/.cpp` |
- 
+| **Cross-Stream Sync & Safety** | Stack-allocated `StreamManager::LayerGuard` binds device and stream, waits on neighbor events, and calls `record_stream` on direct inputs, custom variables, and lower-layer stacked producer tensors | Runs before any per-layer zero allocation so every op lands on the right stream and PyTorch's caching allocator never recycles a tensor while an upper layer stream is still reading it. | `src/backend/stream_manager.h/.cpp`, `src/backend/router.cpp` |
+| **Async Convergence & Rollback** | `ConvergenceTracker` reduces layer `converged` flags on the top layer's CUDA stream and copies 1 byte asynchronously into pinned host memory (`conv_host_buf_`) tracked by per-pass `CUDAEvent`s | Non-blocking `poll_and_reclaim` checks halting without stalling the GPU every pass, achieving up to `1.35x` median inference speedup over `Compiled Sync` on `conv_12L`. Speculative passes beyond `best_pass` are dropped on rollback and skipped by Autograd. | `src/backend/convergence.h/.cpp`, `src/backend/router.cpp` |
+| **Thread-Local Modes & Fallbacks** | Workers inherit caller `GradMode` and `InferenceMode`, forward exceptions back to Python, and fall back to serial dispatch for single-layer or shared-weight stacks | Makes `torch.no_grad()` and error handling work reliably across threads while preventing race conditions if multiple depths share one module pointer. | `src/backend/wavefront.h`, `src/backend/router.cpp`, `src/backend/thread_pool.h` |
+| **Memory & Backprop** | Automatic PyTorch Autograd across streams, eager reclamation of finished passes (`PassState::clear`), and user-controlled `.detach()` or chunking | Full BPTT training uses about 42% more peak VRAM than `torch.compile` on `xlarge_8L` due to unfused TorchScript activations and cross-stream lifetimes, while inference VRAM is 3.7% to 4.3% lower on heavy workloads and `chunk_2` JEPA cuts VRAM by 59.4% for a 7.6% latency cost. | `src/backend/pass_state.h`, `src/backend/router.cpp`, `src/backend/stream_manager.cpp`, `src/backend/convergence.cpp` |
+| **Resource Caching** | Persistent CUDA streams, layer events, done events, convergence events, pinned host buffer, and a single shared 0D zero tensor for masked slots | Reuses GPU sync objects across passes and avoids per-step dummy zero allocations on mixed-shape stacks. V1's cached 0D `idx` and `tick` tensors were removed once V2 switched to native `int64_t` arguments. | `src/backend/stream_manager.h/.cpp`, `src/backend/convergence.h/.cpp`, `src/backend/pass_state.h`, `src/flb_router/flb_router.py` |
+| **Debugging** | Built-in `debug=True` flag protected by a mutex in C++ | Logs each `(tick, layer, step)` in sequential mode or `(token, tick, layer, iter)` in settling mode cleanly without scrambling console output across worker threads. | `src/backend/router.h/.cpp` |
+
 ## Build Instructions
 
-Ensure your Conda environment is active with PyTorch, numpy, and ninja installed, then install the package in editable mode with the C++ extension compiled:
+Activate your Conda environment with PyTorch (with CUDA if running on GPU), install the Python dependencies, and compile the C++ extension in editable mode.
 
 ```bash
 conda activate FLB-Router
-pip install --no-build-isolation -e .
+pip install -r requirements.txt
+pip install --no-build-isolation --no-deps -e .
 ```
 
-## Run Instructions & Testing
-
-To verify the build and run the test suite (comparing the routing engine against a pure Python sequential baseline), execute:
+To do a clean rebuild after editing any C++ backend files, clear build/ first.
 
 ```bash
-PYTHONPATH=. pytest -v
+rm -rf build/ && pip install --no-build-isolation --no-deps -e .
+```
+
+## Run Instructions
+Testing
+
+Run the full parity and unit test suite across CPU (and CUDA automatically when a GPU is available).
+
+```bash
+pytest -v
+```
+
+Run a subset of tests matching a keyword (for example convergence or stacked stream tests).
+
+```bash
+pytest -v -k "convergence"
+```
+
+Clean rebuild and run all tests in one command.
+
+```bash
+rm -rf build/ && pip install --no-build-isolation --no-deps -e . && pytest -v
+```
+
+## Benchmarks & Plotting
+
+All GPU benchmarks require CUDA and write CSV files to src/benchmarks/results/ and PNG figures to src/benchmarks/plots/.
+
+Run the full benchmark suite in isolated subprocesses and generate plots using median timings (recommended to filter single-trial desktop GPU spikes).
+
+```bash
+python src/benchmarks/run_all.py --metric median
+```
+
+Run the full suite with mean timings and standard deviation error bars, or skip plot generation.
+
+```bash
+python src/benchmarks/run_all.py --metric mean
+python src/benchmarks/run_all.py --skip-plots
+```
+
+Run only specific stages (sequential, jepa, convergence, plots).
+
+```bash
+python src/benchmarks/run_all.py --only sequential plots --metric median
+```
+
+Run any individual benchmark script directly.
+
+```bash
+python src/benchmarks/sequential.py
+python src/benchmarks/jepa_training.py
+python src/benchmarks/convergence.py
+```
+
+Regenerate plots from existing CSV files without re-running the benchmarks.
+
+```bash
+python src/benchmarks/plot_results.py --metric median
+python src/benchmarks/plot_results.py --metric mean
 ```
 
 ## Code Layout
-* README.md - Project overview, build/run instructions, and code organization guide.
-* AI_USAGE.md - Required disclosure log of AI tooling, generated components, and verification methods.
-* setup.py - Build configuration script compiling the C++/CUDA extension (`flb_router._C`) via PyTorch `cpp_extension`.
+
+* README.md - Project overview, V2 design decisions, build/run commands, and repository layout.
+* AI_USAGE.md - Disclosure log of AI tooling, generated components, and verification methods.
+* setup.py - Build script compiling the C++/CUDA extension (flb_router._C) via PyTorch cpp_extension.
 * requirements.txt - Python package dependencies for the Conda environment.
+
 * src/
    * flb_router/ - Main Python package directory.
-      * __init__.py - Exposes `FlbRouter`.
-      * flb_router.py - Main PyTorch module interface, lazy compilation trigger, and Python reference wavefront loop.
-      * helpers/ - Compilation utilities for `torch.jit.script` and fallback handling.
-         * __init__.py - Exposes `FlbRouter/helpers`.
-   * backend/ - C++ backend source directory.
-      * router.h & router.cpp - C++ multi-stream CUDA wavefront execution engine.
-      * bindings.cpp - Pybind11 bridge exposing C++ classes to Python.
-   * tests/ - Test suite directory.
-      * Unit and parity tests comparing the C++/CUDA wavefront against a pure Python baseline.
+      * __init__.py - Exposes FlbRouter.
+      * flb_router.py - PyTorch nn.Module interface, argument validation, custom variable setup, and lazy compilation trigger.
+      * helpers/ - Internal frontend utilities.
+         * __init__.py - Package initializer for helpers.
+         * compiler.py - Lazy torch.jit.script compiler cached by layer IDs, device, dtype, and train/eval mode with shared-module deduplication.
+
+   * backend/ - C++/CUDA extension source directory.
+      * bindings.cpp - Pybind11 bridge exposing Router to Python and releasing the GIL during forward().
+      * router.h & router.cpp - Top-level C++ orchestrator validating inputs and driving single-pass and settling wavefronts.
+      * wavefront.h - Barrier-free atomic DAG scheduler (run_wavefront_dag) plus serial tick and pass fallbacks.
+      * thread_pool.h - Persistent stream-pinned worker pool with one private queue per thread.
+      * stream_manager.h & stream_manager.cpp - Paired CUDA stream pool, layer completion events, and RAII LayerGuard for cross-stream memory safety.
+      * convergence.h & convergence.cpp - ConvergenceTracker managing GPU vote reduction, pinned host polling, safe pass reclamation, and rollback.
+      * pass_state.h - RunConfig, InitialState, PassState, and destination-indexed input/output packing helpers.
+
+   * tests/ - Parity and unit test suite.
+      * reference.py - Isolated pure Python reference implementation of the V2 wavefront loop.
+      * blocks.py - Test layer modules covering standard, resizing, custom-variable, converging, stacked-stream, and multiscale-decoder signatures.
+      * helpers.py - Shared device selection, input cloning, and output/gradient parity assertion helpers.
+      * test_router.py - Pytest suite checking CPU and CUDA forward/backward parity, convergence rollback, stacked streams, and error handling.
+
+   * benchmarks/ - GPU benchmark suite and figure generation.
+      * common.py - Shared CUDA event timing harness, GPU warmup, CSV writer, and FLB/TriadicAttention/JEPA blocks.
+      * sequential.py - Sequential wavefront inference and BPTT training benchmark across 6 model sizes.
+      * jepa_training.py - Heterogeneous JEPA and MultiscaleDecoder training benchmark comparing continuous, chunk_2, and chunk_1 modes.
+      * convergence.py - Adaptive early-halting and async rollback benchmark sweeping settling iterations for inference and training.
+      * plot_results.py - Generates presentation PNG figures from saved CSVs using mean or median timings.
+      * run_all.py - Runs selected or all benchmark stages in isolated subprocesses and regenerates plots.
+      * results/ - Saved benchmark CSV outputs.
+      * plots/ - Generated PNG figures.

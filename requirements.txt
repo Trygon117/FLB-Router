@@ -4,3 +4,4 @@ setuptools>=61.0
 wheel
 ninja
 pytest
+matplotlib

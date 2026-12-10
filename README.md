@@ -3,7 +3,6 @@
 FLB-Router is a C++ and CUDA routing engine with a lightweight Python interface and PyTorch JIT compilation. It runs staggered multi-stream wavefront recurrence for Feedforward-Lateral-Backward (FLB) neural network layers.
 
 ## Usage & API Reference
-## Usage & API Reference
 
 ### 1. Quick Start
 

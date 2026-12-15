@@ -20,7 +20,7 @@ struct RunConfig {
     int64_t num_layers = 0;
     int64_t num_vars = 0;
     StackConfig stack;
-    const std::vector<torch::Tensor>& var_zeros;
+    const std::vector<torch::Tensor>& var_zeros; // This is a a reference to a zero copy so we dont need to allocate new memory for empty tensors
 };
 
 // Non-owning view of the starting recurrent states for a sequence or settling token.

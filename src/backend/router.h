@@ -24,12 +24,17 @@ using ForwardResult = std::tuple<
     std::vector<std::vector<torch::Tensor>>
 >;
 
+// Coordinates multi-stream wavefront execution and adaptive early halting across compiled FLB layers.
 class Router {
 public:
+    // Create a router instance with optional per-tick execution logging.
     explicit Router(bool debug = false);
 
+    // Register compiled TorchScript layers, check for shared modules, and size the pinned thread pool.
     void set_layers(const std::vector<torch::jit::Module>& layers);
 
+    // Run the sequence in sequential mode (max_iters == 1) or adaptive settling mode (max_iters > 1)
+    // and return top outputs along with the final recurrent states.
     ForwardResult forward(
         const torch::Tensor& x,
         int64_t seq_dim = 1,
@@ -46,10 +51,12 @@ public:
         const torch::Tensor& stack_zero = torch::Tensor()
     );
 
+    // Return iterations used per token and total wavefront ticks from the last forward() call.
     const std::vector<int64_t>& last_iters() const { return last_iters_; }
     int64_t last_ticks() const { return last_ticks_; }
 
 private:
+    // Validate forward() inputs and state lengths, returning the normalized seq_dim.
     int64_t validate_forward_args(
         const torch::Tensor& x,
         int64_t seq_dim,
@@ -59,6 +66,7 @@ private:
         double converge_fraction
     ) const;
 
+    // Run one (layer, pass) node on its assigned CUDA stream, sync neighbors, and store outputs.
     void run_layer_step(
         int64_t layer,
         int64_t pass,
@@ -72,6 +80,7 @@ private:
         std::vector<PassState>& passes
     );
 
+    // Run sequential wavefront mode (max_iters == 1), overlapping tokens across one pass per step.
     void run_single_pass_sequence(
         const torch::Tensor& x,
         int64_t seq_dim,
@@ -84,6 +93,7 @@ private:
         std::vector<std::vector<torch::Tensor>>& final_custom
     );
 
+    // Run up to max_iters settling passes for one token with async convergence polling and rollback.
     int64_t run_settling_token(
         int64_t token_idx,
         const RunConfig& config,
